@@ -212,7 +212,7 @@ python -m train.train_joint_phase1 \
   --tb
 ```
 
-Pareto sweep over ETA-risk coefficients:
+Post-hoc Pareto analysis over an ETA-risk coefficient sweep:
 
 ```bash
 python -m train.run_pareto_sweep \

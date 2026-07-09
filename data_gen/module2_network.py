@@ -81,7 +81,7 @@ def save_network_csv(net: NetworkData, out_dir: str | Path) -> Tuple[Path, Path]
     Save nodes.csv and edges.csv.
 
     nodes.csv: node_id,x_km,y_km
-    edges.csv: u,v,length_km
+    edges.csv: u,v,length_km (saved in both directions for downstream directed loaders)
     """
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -99,7 +99,9 @@ def save_network_csv(net: NetworkData, out_dir: str | Path) -> Tuple[Path, Path]
         w = csv.writer(f)
         w.writerow(["u", "v", "length_km"])
         for u, v, data in net.G.edges(data=True):
-            w.writerow([u, v, float(data.get("length_km", 0.0))])
+            length_km = float(data.get("length_km", 0.0))
+            w.writerow([u, v, length_km])
+            w.writerow([v, u, length_km])
 
     return nodes_path, edges_path
 

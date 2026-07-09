@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
-from train.eval_dispatch_ppo import evaluate, _safe_nan_stats
+from train.eval_dispatch_ppo import evaluate, _safe_nan_stats, load_config
 
 
 def pareto_mask(rows):
@@ -72,6 +72,7 @@ def maybe_make_plots(rows, out_dir: Path) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
+    parser.add_argument("--config", type=str, default="configs/final_main.yaml")
     parser.add_argument("--model", type=str, default="outputs/maskable_ueta_seed2.zip")
     parser.add_argument("--vecnorm", type=str, default="outputs/vecnormalize.pkl")
     parser.add_argument("--episodes", type=int, default=200)
@@ -79,6 +80,7 @@ def main() -> None:
     parser.add_argument("--out_csv", type=str, default="outputs/eval_exports/pareto_phase44_maskable_ueta_seed2.csv")
     parser.add_argument("--no_plots", action="store_true")
     args = parser.parse_args()
+    cfg = load_config(args.config)
 
     alpha_grid = [0.00, 0.01, 0.02, 0.05]
     beta_grid = [0.00, 0.005, 0.01, 0.02]
@@ -88,7 +90,9 @@ def main() -> None:
         for beta in beta_grid:
             tag = f"phase44_a{alpha:.3f}_b{beta:.3f}".replace(".", "p")
             print(f"[pareto] evaluating alpha={alpha:.3f}, beta={beta:.3f}")
-            rewards, eta_maes, eta_rmses, eta_nlls, eta_enabled_flags, _seeds = evaluate(
+            rewards, eta_maes, eta_rmses, eta_nlls, eta_enabled_flags, _seeds, episode_stats = evaluate(
+                cfg=cfg,
+                config_path=args.config,
                 model_path=args.model,
                 vecnorm_path=args.vecnorm,
                 episodes=int(args.episodes),
@@ -96,6 +100,7 @@ def main() -> None:
                 deterministic=True,
                 no_inject=False,
                 force_policy=False,
+                allow_fallback_repair=False,
                 greedy_only=False,
                 trace_first_episode=False,
                 alpha_eta_mu=float(alpha),
@@ -107,6 +112,8 @@ def main() -> None:
             eta_mae_mean, eta_mae_std = _safe_nan_stats(eta_maes)
             eta_rmse_mean, eta_rmse_std = _safe_nan_stats(eta_rmses)
             eta_nll_mean, eta_nll_std = _safe_nan_stats(eta_nlls)
+            fallback_rate_mean = float(np.mean([float(s.get("fallback_rate", 0.0)) for s in episode_stats])) if episode_stats else 0.0
+            policy_invalid_rate_mean = float(np.mean([float(s.get("policy_invalid_rate", 0.0)) for s in episode_stats])) if episode_stats else 0.0
 
             row = {
                 "tag": tag,
@@ -123,6 +130,8 @@ def main() -> None:
                 "eta_nll_mean": float(eta_nll_mean),
                 "eta_nll_std": float(eta_nll_std),
                 "eta_metrics_enabled": bool(np.any(np.asarray(eta_enabled_flags, dtype=np.bool_))),
+                "policy_invalid_rate_mean": float(policy_invalid_rate_mean),
+                "fallback_rate_mean": float(fallback_rate_mean),
             }
             rows.append(row)
             print(
@@ -132,6 +141,8 @@ def main() -> None:
                 f"reward_mean={reward_mean:.6f}",
                 f"eta_mae_mean={eta_mae_mean:.6f}",
                 f"eta_nll_mean={eta_nll_mean:.6f}",
+                f"policy_invalid_rate_mean={policy_invalid_rate_mean:.6f}",
+                f"fallback_rate_mean={fallback_rate_mean:.6f}",
             )
 
     efficient = pareto_mask(rows)
@@ -155,6 +166,8 @@ def main() -> None:
         "eta_nll_mean",
         "eta_nll_std",
         "eta_metrics_enabled",
+        "policy_invalid_rate_mean",
+        "fallback_rate_mean",
         "pareto_efficient",
     ]
     with open(out_csv, "w", newline="") as f:

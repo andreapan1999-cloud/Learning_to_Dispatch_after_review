@@ -27,6 +27,7 @@ def make_env(R: int, O: int, duration: int, wait_penalty: float, invalid_action_
         use_gnn_eta=True,
         calibrate_gnn=True,
         calib_samples=2000,
+        node_feat_dim=8,
     )
 
 

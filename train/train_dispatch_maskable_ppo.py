@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import os
 import random
+import shutil
 from datetime import datetime
 from pathlib import Path
 
@@ -15,6 +16,11 @@ from sb3_contrib.common.wrappers import ActionMasker
 from stable_baselines3.common.logger import configure
 from stable_baselines3.common.vec_env import DummyVecEnv
 
+from data_gen.module1_config import load_config
+from data_gen.module2_network import build_network_from_config, save_network_csv
+from data_gen.module3_travel_time import generate_travel_times, save_travel_times_csv, load_edges
+from data_gen.module4_orders import generate_orders, save_orders_csv, load_nodes
+from data_gen.module5_riders import generate_riders, save_riders_csv
 from sim.env_dispatch_ppo import DispatchPPOEnv
 from models.joint_encoder import SB3NodeSetFeaturesExtractor
 
@@ -28,10 +34,63 @@ def set_global_seeds(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
-def make_env(alpha_eta_mu: float = 0.01, beta_eta_sigma: float = 0.01):
+def prepare_training_dataset(cfg: dict, config_path: str) -> dict:
+    sim_cfg = cfg.get("simulation", {})
+    out_cfg = cfg.get("output", {})
+    travel_time_cfg = cfg.get("travel_time", {})
+    orders_cfg = cfg.get("orders", {})
+    riders_cfg = cfg.get("riders", {})
+    network_cfg = cfg.get("network", {})
+
+    duration = int(sim_cfg.get("duration", 180))
+    data_dir = Path(out_cfg.get("dir", "outputs")) / Path(config_path).stem
+    data_dir.mkdir(parents=True, exist_ok=True)
+
+    nodes_file = str(network_cfg.get("nodes_filename", "nodes.csv"))
+    edges_file = str(network_cfg.get("edges_filename", "edges.csv"))
+    travel_times_file = str(travel_time_cfg.get("filename", "travel_times.csv"))
+    orders_file = str(orders_cfg.get("filename", "orders.csv"))
+    riders_file = str(riders_cfg.get("filename", "riders.csv"))
+
+    net = build_network_from_config(cfg)
+    save_network_csv(net, data_dir)
+    if nodes_file != "nodes.csv":
+        shutil.copyfile(data_dir / "nodes.csv", data_dir / nodes_file)
+    if edges_file != "edges.csv":
+        shutil.copyfile(data_dir / "edges.csv", data_dir / edges_file)
+
+    edges = load_edges(data_dir / edges_file)
+    time_step = int(travel_time_cfg.get("time_step_min", 15))
+    tt_rows = generate_travel_times(edges, duration, time_step, cfg)
+    save_travel_times_csv(tt_rows, data_dir / travel_times_file)
+
+    nodes = load_nodes(data_dir / nodes_file)
+    orders = generate_orders(cfg, nodes)
+    save_orders_csv(orders, data_dir / orders_file)
+
+    riders = generate_riders(cfg, nodes)
+    save_riders_csv(riders, data_dir / riders_file)
+
+    return {
+        "data_dir": str(data_dir),
+        "duration": int(duration),
+        "nodes_file": nodes_file,
+        "edges_file": edges_file,
+        "travel_times_file": travel_times_file,
+        "orders_file": orders_file,
+        "riders_file": riders_file,
+    }
+
+
+def make_env(env_files: dict, alpha_eta_mu: float = 0.01, beta_eta_sigma: float = 0.01):
     env = DispatchPPOEnv(
-        data_dir="outputs",
-        duration=180,
+        data_dir=str(env_files["data_dir"]),
+        duration=int(env_files["duration"]),
+        nodes_file=str(env_files["nodes_file"]),
+        edges_file=str(env_files["edges_file"]),
+        travel_times_file=str(env_files["travel_times_file"]),
+        orders_file=str(env_files["orders_file"]),
+        riders_file=str(env_files["riders_file"]),
         use_gnn_eta=True,
         calibrate_gnn=True,
         calib_samples=2000,
@@ -91,6 +150,7 @@ class PrintEtaShapeCallback(BaseCallback):
 
 def main() -> None:
     parser = argparse.ArgumentParser()
+    parser.add_argument("--config", type=str, default="configs/final_main.yaml")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--timesteps", type=int, default=50_000)
     parser.add_argument("--target_kl", type=float, default=0.05)
@@ -105,6 +165,8 @@ def main() -> None:
     args = parser.parse_args()
 
     set_global_seeds(args.seed)
+    cfg = load_config(args.config)
+    env_files = prepare_training_dataset(cfg, args.config)
 
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     tag = args.tag.strip()
@@ -122,6 +184,7 @@ def main() -> None:
 
     venv = DummyVecEnv([
         lambda: make_env(
+            env_files=env_files,
             alpha_eta_mu=float(args.alpha_eta_mu),
             beta_eta_sigma=float(args.beta_eta_sigma),
         )

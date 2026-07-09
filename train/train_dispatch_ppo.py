@@ -110,7 +110,7 @@ def main() -> None:
 
     enc_cfg = NodeSetEncoderConfig(
         flat_dim=39,
-        node_feat_dim=9,
+        node_feat_dim=8,
         R=4,
         O=4,
         present_idx=7,

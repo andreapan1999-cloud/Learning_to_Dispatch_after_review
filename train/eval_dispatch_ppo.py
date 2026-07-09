@@ -632,10 +632,13 @@ def _make_wait_action(action_space, eta_shape: tuple[int, int] | None = None):
         if nvec.size >= 4:
             a[3] = 1 if int(nvec[3]) > 1 else 0
         return a
+    n = getattr(action_space, "n", None)
+    if n is not None:
+        return int(max(0, int(n) - 1))
     return 0
 
 
-def greedy_action_from_eta(eta_mat: np.ndarray, action_masks: np.ndarray, O: int, action_space=None):
+def greedy_action_from_eta(eta_mat: np.ndarray, action_masks: np.ndarray, O: int, action_space=None, venv=None):
     """
     eta_mat: [R,O] or [1,R,O]
     action_masks: [n_actions] or [1,n_actions]
@@ -682,17 +685,16 @@ def greedy_action_from_eta(eta_mat: np.ndarray, action_masks: np.ndarray, O: int
             return out
 
     valid = np.where(m)[0]
-    valid_pairs = valid[valid > 0]
+    valid_pairs = valid[valid != _make_wait_action(action_space, (rr, oo))]
     if valid_pairs.size == 0:
         return _make_wait_action(action_space, (rr, oo))
 
     best_a = None
     best_eta = float("inf")
-    col_o = max(1, int(O))
     for a in valid_pairs:
-        idx = int(a) - 1
-        ri = idx // col_o
-        oi = idx % col_o
+        decoded = _decode_action_for_trace(venv, int(a)) if venv is not None else {}
+        ri = int(decoded.get("ri", -1)) if isinstance(decoded, dict) else -1
+        oi = int(decoded.get("oi", -1)) if isinstance(decoded, dict) else -1
         if ri >= rr or oi >= oo:
             continue
         e = float(eta[ri, oi].item())
@@ -776,9 +778,18 @@ def choose_risk_aware_action(
         if bool(breakdown.get("invalid", 0.0) > 0.5):
             continue
 
-        a = np.asarray(act, dtype=np.int64).reshape(-1)
-        ri = int(a[0])
-        oi = int(a[1])
+        if isinstance(action_space, gym.spaces.MultiDiscrete):
+            a = np.asarray(act, dtype=np.int64).reshape(-1)
+            ri = int(a[0])
+            oi = int(a[1])
+            pickup_idx = int(a[2]) if a.size > 2 else None
+            dropoff_idx = int(a[3]) if a.size > 3 else None
+        else:
+            decoded = _decode_action_for_trace(venv, act)
+            ri = int(decoded.get("ri", -1)) if isinstance(decoded, dict) else -1
+            oi = int(decoded.get("oi", -1)) if isinstance(decoded, dict) else -1
+            pickup_idx = None if not isinstance(decoded, dict) else decoded.get("pickup_idx")
+            dropoff_idx = None if not isinstance(decoded, dict) else decoded.get("dropoff_idx")
         if eta_mu_mat is None or eta_sigma_mat is None:
             continue
         if (
@@ -823,8 +834,8 @@ def choose_risk_aware_action(
                 "score": float(score),
                 "ri": int(ri),
                 "oi": int(oi),
-                "pickup_idx": int(a[2]) if a.size > 2 else None,
-                "dropoff_idx": int(a[3]) if a.size > 3 else None,
+                "pickup_idx": pickup_idx,
+                "dropoff_idx": dropoff_idx,
                 "eta_mu_selected": float(eta_mu_selected),
                 "eta_sigma_selected": float(eta_sigma_selected),
             }
@@ -990,7 +1001,11 @@ def _has_dispatch_decision(action_space, action_masks) -> bool:
         return rider_ok and order_ok
     if m.size <= 1:
         return False
-    return bool(np.any(m[1:]))
+    wait_idx = _make_wait_action(action_space)
+    dispatch_mask = np.asarray(m, dtype=bool).copy()
+    if 0 <= int(wait_idx) < dispatch_mask.size:
+        dispatch_mask[int(wait_idx)] = False
+    return bool(np.any(dispatch_mask))
 
 
 def _decode_action_for_trace(venv, action):
@@ -1064,6 +1079,16 @@ def print_trace_action_space_info(venv):
                 print(f"[trace] decode ex0={env0.decode_action(ex0)}")
                 print(f"[trace] decode ex1={env0.decode_action(ex1)}")
                 print(f"[trace] decode ex2={env0.decode_action(ex2)}")
+    elif n is not None:
+        e = unwrap_env_for_attr(venv, "envs")
+        if e is not None and len(e.envs) > 0:
+            w = e.envs[0]
+            env0 = getattr(w, "unwrapped", w)
+            if hasattr(env0, "decode_action"):
+                ex0 = 0
+                exw = int(max(0, n - 1))
+                print(f"[trace] decode ex0={env0.decode_action(ex0)}")
+                print(f"[trace] decode wait={env0.decode_action(exw)}")
 
 
 def resolve_eta_pred(venv, model, full_obs, eta_pred_hint=None):
@@ -1201,35 +1226,44 @@ def eval_eta_for_greedy_action(
     if not isinstance(full_obs, dict):
         return float("nan"), float("nan"), float("nan"), False, {}
 
-    if not isinstance(action_space, gym.spaces.MultiDiscrete):
-        return float("nan"), float("nan"), float("nan"), False, {
-            "pred_source": pred_source,
-            "sigma_source": sigma_source,
-            "gt_source": gt_source,
-            "reason": "unsupported_action_space",
-        }
-
-    a = np.asarray(env_action, dtype=np.int64).reshape(-1)
-    if a.size < 2:
-        return float("nan"), float("nan"), float("nan"), False, {
-            "pred_source": pred_source,
-            "sigma_source": sigma_source,
-            "gt_source": gt_source,
-            "reason": "bad_action_shape",
-        }
-
-    action_ri = int(a[0])
-    action_oi = int(a[1])
-    nvec = np.asarray(action_space.nvec, dtype=np.int64)
-    wait_ri = int(nvec[0] - 1)
-    wait_oi = int(nvec[1] - 1)
-    if action_ri == wait_ri or action_oi == wait_oi:
-        return float("nan"), float("nan"), float("nan"), False, {
-            "pred_source": pred_source,
-            "sigma_source": sigma_source,
-            "gt_source": gt_source,
-            "reason": "wait_action",
-        }
+    if isinstance(action_space, gym.spaces.MultiDiscrete):
+        a = np.asarray(env_action, dtype=np.int64).reshape(-1)
+        if a.size < 2:
+            return float("nan"), float("nan"), float("nan"), False, {
+                "pred_source": pred_source,
+                "sigma_source": sigma_source,
+                "gt_source": gt_source,
+                "reason": "bad_action_shape",
+            }
+        action_ri = int(a[0])
+        action_oi = int(a[1])
+        nvec = np.asarray(action_space.nvec, dtype=np.int64)
+        wait_ri = int(nvec[0] - 1)
+        wait_oi = int(nvec[1] - 1)
+        if action_ri == wait_ri or action_oi == wait_oi:
+            return float("nan"), float("nan"), float("nan"), False, {
+                "pred_source": pred_source,
+                "sigma_source": sigma_source,
+                "gt_source": gt_source,
+                "reason": "wait_action",
+            }
+        ri = int(action_ri)
+        oi = int(action_oi)
+        coord_source = "local_action_indices"
+    else:
+        decoded = chosen_decoded if isinstance(chosen_decoded, dict) else _decode_action_for_trace(venv, env_action)
+        if isinstance(decoded, dict) and bool(decoded.get("is_wait", False)):
+            return float("nan"), float("nan"), float("nan"), False, {
+                "pred_source": pred_source,
+                "sigma_source": sigma_source,
+                "gt_source": gt_source,
+                "reason": "wait_action",
+            }
+        action_ri = int(decoded.get("ri", -1)) if isinstance(decoded, dict) else -1
+        action_oi = int(decoded.get("oi", -1)) if isinstance(decoded, dict) else -1
+        ri = int(action_ri)
+        oi = int(action_oi)
+        coord_source = "decoded_action_indices"
 
     eta_pred = eta_pred_hint
     if eta_pred is None and model is not None:
@@ -1250,9 +1284,6 @@ def eval_eta_for_greedy_action(
             "mask_present": bool(eta_mask is not None),
         }
 
-    ri = int(action_ri)
-    oi = int(action_oi)
-    coord_source = "local_action_indices"
     if ri < 0 or oi < 0:
         return float("nan"), float("nan"), float("nan"), False, {
             "pred_source": pred_source,
@@ -1345,6 +1376,7 @@ def run_one(
     deterministic: bool,
     no_inject: bool,
     force_policy: bool,
+    allow_fallback_repair: bool,
     alpha_eta_mu: float = 0.01,
     beta_eta_sigma: float = 0.01,
     progress_debug: bool = False,
@@ -1353,7 +1385,7 @@ def run_one(
     greedy_only: bool = False,
     random_policy: bool = False,
     trace: bool = False,
-) -> Tuple[float, float, float, float, bool]:
+) -> Tuple[float, float, float, float, bool, dict]:
     obs = reset_vecenv(venv, seed)
     debug_eval = False
 
@@ -1370,6 +1402,10 @@ def run_one(
     trace_lines = 0
     R, O = 4, 4
     last_progress_line = None
+    decision_steps = 0
+    policy_invalid_steps = 0
+    fallback_steps = 0
+    env_invalid_steps = 0
 
     if progress_debug:
         env0 = _get_env0(venv)
@@ -1387,6 +1423,8 @@ def run_one(
         base = getattr(venv, "venv", venv)
         action_space = base.action_space
         decision_step = _has_dispatch_decision(action_space, action_masks)
+        if decision_step:
+            decision_steps += 1
         risk_diag = None
 
         obs_flat = obs
@@ -1449,7 +1487,7 @@ def run_one(
             if action is None and isinstance(full_obs, dict) and action_masks is not None:
                 eta_fb = as_eta_mat(full_obs.get("eta_tgt"), R=R, O=O)
                 if eta_fb is not None:
-                    action = greedy_action_from_eta(eta_fb, action_masks, O=O, action_space=action_space)
+                    action = greedy_action_from_eta(eta_fb, action_masks, O=O, action_space=action_space, venv=venv)
             if action is None:
                 action = _make_wait_action(action_space)
         else:
@@ -1472,7 +1510,7 @@ def run_one(
             if action is None and isinstance(full_obs, dict) and action_masks is not None:
                 eta_fb = as_eta_mat(full_obs.get("eta_tgt"), R=R, O=O)
                 if eta_fb is not None:
-                    action = greedy_action_from_eta(eta_fb, action_masks, O=O, action_space=action_space)
+                    action = greedy_action_from_eta(eta_fb, action_masks, O=O, action_space=action_space, venv=venv)
 
             if action is None:
                 action = _make_wait_action(action_space)
@@ -1494,10 +1532,14 @@ def run_one(
         fallback_source = None
         env_action = chosen_action_raw
         executed_diag = chosen_diag
+        policy_action_invalid = False
 
         if not greedy_only:
             needs_fallback = bool((not chosen_action_allowed_by_mask) or (not bool(chosen_diag.get("dispatch_valid", False))))
-            if needs_fallback:
+            policy_action_invalid = bool(needs_fallback and decision_step)
+            if policy_action_invalid:
+                policy_invalid_steps += 1
+            if needs_fallback and allow_fallback_repair:
                 repaired = None
                 repaired_source = None
                 if greedy_action is not None and bool(greedy_diag.get("dispatch_valid", False)):
@@ -1506,7 +1548,7 @@ def run_one(
                 if repaired is None and isinstance(full_obs, dict):
                     eta_fb = as_eta_mat(full_obs.get("eta_tgt"), R=R, O=O)
                     if eta_fb is not None:
-                        eta_repaired = greedy_action_from_eta(eta_fb, action_masks, O=O, action_space=action_space)
+                        eta_repaired = greedy_action_from_eta(eta_fb, action_masks, O=O, action_space=action_space, venv=venv)
                         eta_repaired_diag = _inspect_action_for_trace(venv, eta_repaired, require_eta=True)
                         if bool(eta_repaired_diag.get("dispatch_valid", False)):
                             repaired = eta_repaired
@@ -1534,6 +1576,8 @@ def run_one(
                         f"fallback_source={fallback_source}",
                         f"fallback_action={np.asarray(env_action).tolist()}",
                     )
+            if fallback_triggered:
+                fallback_steps += 1
 
         chosen_decoded = _decode_action_for_trace(venv, chosen_action_raw)
         greedy_decoded = _decode_action_for_trace(venv, greedy_action) if greedy_action is not None else None
@@ -1585,6 +1629,8 @@ def run_one(
             invalid_flag = bool(info0.get("invalid", False))
         except Exception:
             invalid_flag = False
+        if invalid_flag:
+            env_invalid_steps += 1
         wait_action_penalty = float(info0.get("reward_wait_action", 0.0)) if isinstance(info0, dict) else 0.0
         wait_backlog_penalty = float(info0.get("reward_wait_backlog", 0.0)) if isinstance(info0, dict) else 0.0
         chosen_components = info0.get("reward_components", {}) if isinstance(info0, dict) else {}
@@ -1668,6 +1714,8 @@ def run_one(
                 f"fallback_triggered={fallback_triggered}",
                 f"fallback_reason={fallback_reason}",
                 f"fallback_source={fallback_source}",
+                f"policy_action_invalid={policy_action_invalid}",
+                f"allow_fallback_repair={allow_fallback_repair}",
                 f"executed_decoded={executed_decoded}",
                 f"r={step_reward:.4f}",
                 f"wait_action_pen={wait_action_penalty:.4f}",
@@ -1844,7 +1892,17 @@ def run_one(
                 ),
                 RuntimeWarning,
             )
-    return ep_reward, mae, rmse, nll, bool(eta_metrics_enabled)
+    episode_stats = {
+        "decision_steps": int(decision_steps),
+        "policy_invalid_steps": int(policy_invalid_steps),
+        "fallback_steps": int(fallback_steps),
+        "env_invalid_steps": int(env_invalid_steps),
+        "policy_invalid_rate": float(policy_invalid_steps / max(1, decision_steps)),
+        "fallback_rate": float(fallback_steps / max(1, decision_steps)),
+        "env_invalid_rate": float(env_invalid_steps / max(1, step_cnt)),
+        "allow_fallback_repair": bool(allow_fallback_repair),
+    }
+    return ep_reward, mae, rmse, nll, bool(eta_metrics_enabled), episode_stats
 
 def evaluate(
     cfg: dict | None,
@@ -1856,6 +1914,7 @@ def evaluate(
     deterministic: bool,
     no_inject: bool,
     force_policy: bool,
+    allow_fallback_repair: bool = False,
     greedy_only: bool = False,
     random_policy: bool = False,
     trace_first_episode: bool = False,
@@ -1869,7 +1928,7 @@ def evaluate(
     greedy_top_k_couriers: int | None = None,
     greedy_top_k_positions: int | None = None,
     profile_hotspots: bool = False,
-) -> Tuple[np.ndarray, List[float], List[float], List[float], List[bool], List[int]]:
+) -> Tuple[np.ndarray, List[float], List[float], List[float], List[bool], List[int], List[dict]]:
     use_random = bool(random_policy)
     env_files = _prepare_eval_dataset(cfg, config_path=config_path)
     cfg_duration = int(env_files["duration"])
@@ -1934,6 +1993,7 @@ def evaluate(
     eta_nlls: List[float] = []
     eta_enabled_flags: List[bool] = []
     seeds: List[int] = []
+    episode_stats: List[dict] = []
 
     for i in range(episodes):
         seed = seed_base + i
@@ -1974,7 +2034,7 @@ def evaluate(
         if model is not None:
             model.set_env(venv)
 
-        r, eta_mae, eta_rmse, eta_nll, eta_enabled = run_one(
+        r, eta_mae, eta_rmse, eta_nll, eta_enabled, stats = run_one(
             model=model,
             model_kind=model_kind,
             venv=venv,
@@ -1982,6 +2042,7 @@ def evaluate(
             deterministic=deterministic,
             no_inject=no_inject,
             force_policy=force_policy,
+            allow_fallback_repair=bool(allow_fallback_repair),
             alpha_eta_mu=float(alpha_eta_mu),
             beta_eta_sigma=float(beta_eta_sigma),
             progress_debug=bool(progress_debug),
@@ -1998,6 +2059,7 @@ def evaluate(
         eta_nlls.append(float(eta_nll))
         eta_enabled_flags.append(bool(eta_enabled))
         seeds.append(int(seed))
+        episode_stats.append(dict(stats))
 
         try:
             venv.close()
@@ -2011,6 +2073,7 @@ def evaluate(
         eta_nlls,
         eta_enabled_flags,
         seeds,
+        episode_stats,
     )
 
 def run_mask_self_check(cfg: dict | None = None, seed: int = 0, steps: int = 50) -> None:
@@ -2019,12 +2082,16 @@ def run_mask_self_check(cfg: dict | None = None, seed: int = 0, steps: int = 50)
     _ = obs
     for _k in range(int(steps)):
         mask = np.asarray(env.action_masks())
-        nvec = np.asarray(env.action_space.nvec, dtype=np.int64)
-        assert mask.shape == (int(np.sum(nvec)),), f"bad mask shape: {mask.shape}"
-        segs = decode_mask(mask, nvec)
-        assert len(segs) == len(nvec), "bad number of segments"
-        for i, seg in enumerate(segs):
-            assert seg.size > 0, f"segment {i} empty"
+        if isinstance(env.action_space, gym.spaces.MultiDiscrete):
+            nvec = np.asarray(env.action_space.nvec, dtype=np.int64)
+            assert mask.shape == (int(np.sum(nvec)),), f"bad mask shape: {mask.shape}"
+            segs = decode_mask(mask, nvec)
+            assert len(segs) == len(nvec), "bad number of segments"
+            for i, seg in enumerate(segs):
+                assert seg.size > 0, f"segment {i} empty"
+        else:
+            assert mask.shape == (int(env.action_space.n),), f"bad mask shape: {mask.shape}"
+            assert bool(np.any(mask)), "all discrete action slots masked"
         a = env.greedy_insertion_action()
         env.step(a)
     print(f"[mask-check] ok steps={int(steps)} seed={int(seed)}")
@@ -2045,6 +2112,7 @@ def main():
     parser.add_argument("--deterministic", action="store_true")
     parser.add_argument("--tag", type=str, default="")
     parser.add_argument("--force_policy", action="store_true")
+    parser.add_argument("--allow_fallback_repair", action="store_true")
     parser.add_argument("--greedy_only", action="store_true")
     parser.add_argument("--random_policy", action="store_true")
     parser.add_argument("--trace_first_episode", action="store_true")
@@ -2064,7 +2132,7 @@ def main():
         run_mask_self_check(cfg=cfg, seed=int(args.seed_base), steps=50)
         return
 
-    rewards, eta_maes, eta_rmses, eta_nlls, eta_enabled_flags, seeds = evaluate(
+    rewards, eta_maes, eta_rmses, eta_nlls, eta_enabled_flags, seeds, episode_stats = evaluate(
         cfg=cfg,
         config_path=args.config,
         model_path=args.model,
@@ -2074,6 +2142,7 @@ def main():
         deterministic=args.deterministic,
         no_inject=args.no_inject,
         force_policy=args.force_policy,
+        allow_fallback_repair=bool(args.allow_fallback_repair),
         greedy_only=args.greedy_only,
         random_policy=args.random_policy,
         trace_first_episode=args.trace_first_episode,
@@ -2094,9 +2163,41 @@ def main():
     csv_path = out_dir / f"eval_{mode}{tag}.csv"
     with open(csv_path, "w", newline="") as f:
         writer = csv.writer(f)
-        writer.writerow(["episode", "seed", "reward", "eta_mae", "eta_rmse", "eta_nll"])
-        for i, (s, r, m, e, n) in enumerate(zip(seeds, rewards, eta_maes, eta_rmses, eta_nlls)):
-            writer.writerow([i, s, float(r), float(m), float(e), float(n)])
+        writer.writerow(
+            [
+                "episode",
+                "seed",
+                "reward",
+                "eta_mae",
+                "eta_rmse",
+                "eta_nll",
+                "decision_steps",
+                "policy_invalid_steps",
+                "policy_invalid_rate",
+                "fallback_steps",
+                "fallback_rate",
+                "env_invalid_steps",
+                "env_invalid_rate",
+            ]
+        )
+        for i, (s, r, m, e, n, stats) in enumerate(zip(seeds, rewards, eta_maes, eta_rmses, eta_nlls, episode_stats)):
+            writer.writerow(
+                [
+                    i,
+                    s,
+                    float(r),
+                    float(m),
+                    float(e),
+                    float(n),
+                    int(stats.get("decision_steps", 0)),
+                    int(stats.get("policy_invalid_steps", 0)),
+                    float(stats.get("policy_invalid_rate", 0.0)),
+                    int(stats.get("fallback_steps", 0)),
+                    float(stats.get("fallback_rate", 0.0)),
+                    int(stats.get("env_invalid_steps", 0)),
+                    float(stats.get("env_invalid_rate", 0.0)),
+                ]
+            )
 
     
    
@@ -2105,6 +2206,9 @@ def main():
     eta_rmse_mean, eta_rmse_std = _safe_nan_stats(eta_rmses)
     eta_nll_mean, eta_nll_std = _safe_nan_stats(eta_nlls)
     eta_metrics_enabled = bool(np.any(np.asarray(eta_enabled_flags, dtype=np.bool_)))
+    fallback_rates = [float(s.get("fallback_rate", 0.0)) for s in episode_stats]
+    policy_invalid_rates = [float(s.get("policy_invalid_rate", 0.0)) for s in episode_stats]
+    env_invalid_rates = [float(s.get("env_invalid_rate", 0.0)) for s in episode_stats]
 
     summary = {
         "model": args.model,
@@ -2112,6 +2216,7 @@ def main():
         "episodes": int(len(rewards)),
         "seed_base": int(args.seed_base),
         "mode": mode,
+        "allow_fallback_repair": bool(args.allow_fallback_repair),
         "alpha_eta_mu": float(args.alpha_eta_mu),
         "beta_eta_sigma": float(args.beta_eta_sigma),
         "eta_metrics_enabled": bool(eta_metrics_enabled),
@@ -2125,6 +2230,9 @@ def main():
         "eta_rmse_std": eta_rmse_std,
         "eta_nll_mean": eta_nll_mean,
         "eta_nll_std": eta_nll_std,
+        "policy_invalid_rate_mean": float(np.mean(policy_invalid_rates)) if policy_invalid_rates else 0.0,
+        "fallback_rate_mean": float(np.mean(fallback_rates)) if fallback_rates else 0.0,
+        "env_invalid_rate_mean": float(np.mean(env_invalid_rates)) if env_invalid_rates else 0.0,
     }
 
     json_path = out_dir / f"summary_{mode}{tag}.json"
@@ -2141,6 +2249,12 @@ def main():
     print(
         "reward mean/std/min/max: "
         f"{rewards.mean():.3f} / {rewards.std():.3f} / {rewards.min():.3f} / {rewards.max():.3f}"
+    )
+    print(
+        "policy_invalid_rate / fallback_rate / env_invalid_rate (mean): "
+        f"{summary['policy_invalid_rate_mean']:.3f} / "
+        f"{summary['fallback_rate_mean']:.3f} / "
+        f"{summary['env_invalid_rate_mean']:.3f}"
     )
     print(
     "eta mae mean/std: "

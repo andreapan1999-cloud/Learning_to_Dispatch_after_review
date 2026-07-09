@@ -13,7 +13,7 @@ METHOD_ORDER = ["greedy", "ablation_norisk", "pareto", "ueta", "random"]
 METHOD_LABELS = {
     "greedy": "Greedy",
     "ablation_norisk": "No Risk",
-    "pareto": "Pareto",
+    "pareto": "Risk Sweep (Pareto)",
     "ueta": "UETA",
     "random": "Random",
 }

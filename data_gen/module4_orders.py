@@ -33,6 +33,27 @@ def sample_time_within_hour(h: int, duration_min: int, rng: random.Random) -> in
     return rng.randint(start, end - 1)
 
 
+def valid_hour_weights(hour_weights: List[float], duration_min: int) -> Tuple[List[int], List[float]]:
+    """
+    Restrict sampling to hours that overlap the simulation horizon.
+    The last partial hour is down-weighted by its available fraction.
+    """
+    valid_hours: List[int] = []
+    valid_weights: List[float] = []
+    for h in range(24):
+        start = h * 60
+        if start >= duration_min:
+            break
+        available_min = max(0, min(duration_min, start + 60) - start)
+        if available_min <= 0:
+            continue
+        valid_hours.append(h)
+        valid_weights.append(float(hour_weights[h]) * (float(available_min) / 60.0))
+    if not valid_hours:
+        raise ValueError(f"No valid order hours for duration={duration_min}")
+    return valid_hours, valid_weights
+
+
 def choose_center_node(nodes: List[int], cfg: Dict[str, Any]) -> int:
     """
     Choose a center node for clustered sampling.
@@ -76,12 +97,13 @@ def generate_orders(cfg: Dict[str, Any], nodes: List[int]) -> List[Dict[str, Any
         hour_weights = [1.0] * 24
     if len(hour_weights) != 24:
         raise ValueError("orders.hour_weights must have length 24")
+    valid_hours, valid_weights = valid_hour_weights(hour_weights, duration)
 
     center = choose_center_node(nodes, cfg)
 
     orders: List[Dict[str, Any]] = []
     for oid in range(n_orders):
-        h = rng.choices(range(24), weights=hour_weights, k=1)[0]
+        h = rng.choices(valid_hours, weights=valid_weights, k=1)[0]
         t = sample_time_within_hour(h, duration, rng)
 
         origin = pick_node_clustered(nodes, center, cfg, rng)

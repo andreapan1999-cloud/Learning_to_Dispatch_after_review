@@ -208,7 +208,9 @@ class JointMaskablePPO(MaskablePPO):
             approx_kl_divs = []
 
             for rollout_data in self.rollout_buffer.get(self.batch_size):
-                actions = rollout_data.actions.long().flatten()
+                actions = rollout_data.actions.long()
+                if not hasattr(self.action_space, "nvec"):
+                    actions = actions.flatten()
 
                 values, log_prob, entropy = self.policy.evaluate_actions(
                     rollout_data.observations,

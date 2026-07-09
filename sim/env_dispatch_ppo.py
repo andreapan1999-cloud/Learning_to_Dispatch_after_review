@@ -81,7 +81,7 @@ class DispatchPPOEnv(gym.Env):
         self.greedy_top_k_positions = None if greedy_top_k_positions is None else int(greedy_top_k_positions)
 
         self.flat_dim = 39
-        self.node_feat_dim = int(node_feat_dim) if node_feat_dim is not None else 9
+        self.node_feat_dim = int(node_feat_dim) if node_feat_dim is not None else 8
         if self.node_feat_dim < 8:
             raise ValueError(f"node_feat_dim must be >= 8, got {self.node_feat_dim}")
         self.n_nodes = int(self.R + self.O)
@@ -105,15 +105,20 @@ class DispatchPPOEnv(gym.Env):
         )
 
         self.max_route_length = int(2 * self.O + 2)
-        # MultiDiscrete with sentinel "wait" values on rider/order dimensions.
-        # action = [r_idx_or_wait, o_idx_or_wait, pickup_insert_idx, dropoff_insert_idx]
-        self.action_space = spaces.MultiDiscrete(
-            np.asarray([self.R + 1, self.O + 1, self.max_route_length, self.max_route_length], dtype=np.int64)
-        )
+        self.max_dispatch_actions = int(mask_top_k)
+        if self.max_dispatch_actions <= 0:
+            raise ValueError("mask_top_k must be > 0 when using tuple-index action masking")
+        self.wait_action_idx = int(self.max_dispatch_actions)
+        # 0..max_dispatch_actions-1 map to concrete valid dispatch tuples;
+        # the final slot is the explicit wait action.
+        self.action_space = spaces.Discrete(self.max_dispatch_actions + 1)
         
         # ---- action mask buffer + cache (for MaskablePPO) ----
-        self._mask_buf = np.zeros((int(np.sum(self.action_space.nvec)),), dtype=np.bool_)
+        self._mask_buf = np.zeros((int(self.action_space.n),), dtype=np.bool_)
         self._mask_cache_key = None
+        self._action_candidate_key = None
+        self._action_candidate_stats: Dict[str, int] = {}
+        self._dispatch_action_tuples: List[Tuple[int, int, int, int]] = []
         self._last_eta = None
         self._last_has_pair = False
         self._eta_pred_cache = None  # numpy array [R, O] injected by policy
@@ -417,37 +422,194 @@ class DispatchPPOEnv(gym.Env):
             if bool(terminated) or bool(truncated):
                 return
 
-    def _normalize_action(self, action) -> np.ndarray:
+    def _wait_action_tuple(self) -> List[int]:
+        return [int(self.R), int(self.O), 0, 1]
+
+    def _candidate_cache_state_key(
+        self,
+        riders: List[Dict[str, Any]],
+        orders: List[Dict[str, Any]],
+    ) -> Tuple[Any, ...]:
+        rr, oo = len(riders), len(orders)
+        load = getattr(self.base, "load", {})
+        rider_ids_key = tuple(int(r["rider_id"]) for r in riders)
+        loads_key = tuple(int(load.get(rid, 0)) for rid in rider_ids_key)
+        route_lens_key = tuple(int(len(getattr(self.base, "routes", {}).get(rid, []))) for rid in rider_ids_key)
+        order_ids_key = tuple(int(o["order_id"]) for o in orders)
+        return (
+            int(self.base.t),
+            rr,
+            oo,
+            rider_ids_key,
+            loads_key,
+            route_lens_key,
+            order_ids_key,
+        )
+
+    def _compute_feasible_dispatch_actions(
+        self,
+        riders: List[Dict[str, Any]],
+        orders: List[Dict[str, Any]],
+    ) -> Tuple[List[Tuple[float, int, int, int, int]], Dict[str, int]]:
+        rr, oo = len(riders), len(orders)
+        top_k_heap: List[Tuple[float, int, int, int, int]] = []
+        route_cost_cache: Dict[Tuple[int, ...], float] = {}
+        rider_cap_eff = max(1, min(rr, self.R))
+        order_cap = min(oo, self.O)
+        if order_cap > 1:
+            order_cap = min(
+                order_cap,
+                max(1, int(np.ceil(float(self.max_dispatch_actions) / float(2 * rider_cap_eff)))),
+            )
+        pair_eval_cap = max(
+            2,
+            min(
+                6,
+                int(
+                    np.ceil(
+                        float(self.max_dispatch_actions)
+                        / float(max(1, rider_cap_eff * max(1, order_cap)))
+                    )
+                ),
+            ),
+        )
+        feasible_found = 0
+        rider_order_pairs_evaluated = 0
+        insertion_pairs_evaluated = 0
+
+        def route_cost_cached(nodes: List[int]) -> float:
+            key_nodes = tuple(int(x) for x in nodes)
+            hit = route_cost_cache.get(key_nodes)
+            if hit is not None:
+                return float(hit)
+            val = float(self.base.compute_route_cost(list(key_nodes)))
+            route_cost_cache[key_nodes] = float(val)
+            return float(val)
+
+        for ri in range(min(rr, self.R)):
+            rider = riders[ri]
+            rid = int(rider["rider_id"])
+            route = list(getattr(self.base, "routes", {}).get(rid, []))
+            route_len = int(len(getattr(self.base, "routes", {}).get(rid, [])))
+            max_pick = min(route_len, self.max_route_length - 1)
+            max_drop = min(route_len + 1, self.max_route_length - 1)
+            if max_drop <= 0:
+                continue
+            old_nodes = self.base._route_nodes_from_stops(rider, route)
+            old_cost = route_cost_cached(old_nodes)
+            cur_node = int(self.base.rider_pos.get(rid, int(rider.get("init_node", 0))))
+            order_indices = list(range(min(oo, self.O)))
+            if len(order_indices) > order_cap:
+                order_indices = sorted(
+                    order_indices,
+                    key=lambda oi: (
+                        float(self.base._eta_min(cur_node, int(orders[oi]["origin"])))
+                        + float(self.base._eta_min(int(orders[oi]["origin"]), int(orders[oi]["dest"])))
+                    ),
+                )[:order_cap]
+
+            for oi in order_indices:
+                rider_order_pairs_evaluated += 1
+                order = orders[oi]
+                oid = int(order.get("order_id", -1))
+                pstop = ("pickup", oid, int(order["origin"]))
+                dstop = ("dropoff", oid, int(order["dest"]))
+                pair_evals = 0
+                for p in range(0, max_pick + 1):
+                    d_start = p + 1
+                    if d_start > max_drop:
+                        continue
+                    for d in range(d_start, max_drop + 1):
+                        if pair_evals >= pair_eval_cap:
+                            break
+                        cand = list(route)
+                        cand.insert(int(p), pstop)
+                        cand.insert(int(d), dstop)
+                        if not self.base._is_capacity_feasible_for_stops(rid, cand):
+                            continue
+                        insertion_pairs_evaluated += 1
+                        new_nodes = self.base._route_nodes_from_stops(rider, cand)
+                        delta = float(route_cost_cached(new_nodes) - old_cost)
+                        pair_evals += 1
+                        feasible_found += 1
+                        heap_item = (-float(delta), int(ri), int(oi), int(p), int(d))
+                        if len(top_k_heap) < int(self.max_dispatch_actions):
+                            heapq.heappush(top_k_heap, heap_item)
+                        elif float(delta) < -float(top_k_heap[0][0]):
+                            heapq.heapreplace(top_k_heap, heap_item)
+                    if pair_evals >= pair_eval_cap:
+                        break
+
+        feasible_tuples = sorted(
+            [(-float(neg_delta), int(ri), int(oi), int(p), int(d)) for neg_delta, ri, oi, p, d in top_k_heap],
+            key=lambda x: x[0],
+        )
+        stats = {
+            "rider_order_pairs_evaluated": int(rider_order_pairs_evaluated),
+            "insertion_pairs_evaluated": int(insertion_pairs_evaluated),
+            "feasible_found": int(feasible_found),
+            "kept": int(len(feasible_tuples)),
+        }
+        return feasible_tuples, stats
+
+    def _ensure_action_candidates(
+        self,
+        riders: List[Dict[str, Any]] | None = None,
+        orders: List[Dict[str, Any]] | None = None,
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Tuple[int, int, int, int]]]:
+        if riders is None or orders is None:
+            riders, orders = self._get_candidates()
+        key = self._candidate_cache_state_key(riders, orders)
+        if self._action_candidate_key == key:
+            return riders, orders, list(self._dispatch_action_tuples)
+
+        feasible_tuples, stats = self._compute_feasible_dispatch_actions(riders, orders)
+        self._dispatch_action_tuples = [
+            (int(ri), int(oi), int(p), int(d))
+            for _delta, ri, oi, p, d in feasible_tuples[: self.max_dispatch_actions]
+        ]
+        self._action_candidate_key = key
+        self._action_candidate_stats = stats
+        self._mask_cache_key = None
+        return riders, orders, list(self._dispatch_action_tuples)
+
+    def _normalize_action(self, action) -> int:
         act = np.asarray(action, dtype=np.int64).reshape(-1)
         if act.size == 0:
-            act = np.asarray([self.R, self.O, 0, 1], dtype=np.int64)
+            return int(self.wait_action_idx)
         if act.size == 1:
-            if int(act[0]) == 0:
-                act = np.asarray([self.R, self.O, 0, 1], dtype=np.int64)
-            else:
-                act = np.asarray([0, 0, 0, 0], dtype=np.int64)
-        if act.size < 4:
-            pad = np.zeros((4 - act.size,), dtype=np.int64)
-            act = np.concatenate([act, pad], axis=0)
-        return act[:4]
+            return int(act[0])
+        if act.size >= 4:
+            ri, oi, p, d = (int(act[0]), int(act[1]), int(act[2]), int(act[3]))
+            if ri == self.R or oi == self.O:
+                return int(self.wait_action_idx)
+            target = (ri, oi, p, d)
+            for idx, cand in enumerate(self._dispatch_action_tuples):
+                if cand == target:
+                    return int(idx)
+            return -1
+        return -1
 
     def inspect_action(self, action, require_eta: bool = False) -> Dict[str, Any]:
         riders, orders = self._get_candidates()
-        act = self._normalize_action(action)
-        ri = int(act[0])
-        oi = int(act[1])
-        pickup_idx = int(act[2])
-        dropoff_idx = int(act[3])
+        riders, orders, dispatch_actions = self._ensure_action_candidates(riders, orders)
+        action_index = int(self._normalize_action(action))
         rider_ids = [int(r["rider_id"]) for r in riders]
         order_ids = [int(o["order_id"]) for o in orders]
-        nvec = np.asarray(self.action_space.nvec, dtype=np.int64).reshape(-1)
-        action_in_range = bool(act.size == nvec.size and np.all((act >= 0) & (act < nvec)))
-        is_wait = bool(ri == self.R or oi == self.O)
-        rider_in_bounds = bool(0 <= ri < len(riders))
-        order_in_bounds = bool(0 <= oi < len(orders))
+        action_in_range = bool(0 <= action_index < int(self.action_space.n))
+        is_wait = bool(action_index == self.wait_action_idx)
+        candidate_slot_valid = bool(action_in_range and (not is_wait) and action_index < len(dispatch_actions))
+        if candidate_slot_valid:
+            ri, oi, pickup_idx, dropoff_idx = dispatch_actions[action_index]
+            act = np.asarray([ri, oi, pickup_idx, dropoff_idx], dtype=np.int64)
+        else:
+            ri, oi, pickup_idx, dropoff_idx = self._wait_action_tuple()
+            act = np.asarray([ri, oi, pickup_idx, dropoff_idx], dtype=np.int64)
+        rider_in_bounds = bool(candidate_slot_valid and 0 <= ri < len(riders))
+        order_in_bounds = bool(candidate_slot_valid and 0 <= oi < len(orders))
         rider_id = int(riders[ri]["rider_id"]) if rider_in_bounds else None
         order_id = int(orders[oi]["order_id"]) if order_in_bounds else None
-        pair_in_candidate_mapping = bool(rider_in_bounds and order_in_bounds and rider_id is not None and order_id is not None)
+        pair_in_candidate_mapping = bool(candidate_slot_valid and rider_in_bounds and order_in_bounds and rider_id is not None and order_id is not None)
 
         route_len = None
         valid_pick = False
@@ -459,6 +621,10 @@ class DispatchPPOEnv(gym.Env):
 
         if is_wait:
             failure_reason = "wait_action"
+        elif not action_in_range:
+            failure_reason = "action_index_out_of_range"
+        elif not candidate_slot_valid:
+            failure_reason = "action_slot_empty"
         elif not rider_in_bounds:
             failure_reason = "rider_index_out_of_bounds"
         elif not order_in_bounds:
@@ -551,16 +717,19 @@ class DispatchPPOEnv(gym.Env):
 
         return {
             "action": [int(x) for x in act.tolist()],
+            "action_index": int(action_index),
             "ri": int(ri),
             "oi": int(oi),
             "pickup_idx": int(pickup_idx),
             "dropoff_idx": int(dropoff_idx),
             "is_wait": bool(is_wait),
             "action_in_range": bool(action_in_range),
+            "candidate_slot_valid": bool(candidate_slot_valid),
             "dispatch_valid": bool(dispatch_valid),
             "failure_reason": str(failure_reason),
             "rider_count": int(len(riders)),
             "order_count": int(len(orders)),
+            "candidate_action_count": int(len(dispatch_actions)),
             "candidate_rider_ids": rider_ids,
             "candidate_order_ids": order_ids,
             "rider_in_bounds": bool(rider_in_bounds),
@@ -597,6 +766,7 @@ class DispatchPPOEnv(gym.Env):
         """
         diag = self.inspect_action(action, require_eta=False)
         return {
+            "action_index": int(diag["action_index"]),
             "ri": int(diag["ri"]),
             "oi": int(diag["oi"]),
             "pickup_idx": int(diag["pickup_idx"]),
@@ -618,53 +788,25 @@ class DispatchPPOEnv(gym.Env):
 
     def greedy_insertion_action(self):
         """
-        Greedy baseline action for MultiDiscrete policy space:
-        [rider_idx_or_wait, order_idx_or_wait, pickup_insert_idx, dropoff_insert_idx]
+        Greedy baseline action for tuple-index policy space.
         """
         t0 = time.perf_counter() if self.profile_hotspots else 0.0
         if self.progress_debug:
             print("[progress] entering greedy_insertion_action", flush=True)
         riders, orders = self._get_candidates()
-        if len(riders) == 0 or len(orders) == 0:
+        riders, orders, dispatch_actions = self._ensure_action_candidates(riders, orders)
+        if len(riders) == 0 or len(orders) == 0 or len(dispatch_actions) == 0:
             self._record_hotspot("greedy_insertion_action", time.perf_counter() - t0)
             if self.progress_debug:
                 print("[progress] exiting greedy_insertion_action action=wait no_candidates", flush=True)
-            return np.asarray([self.R, self.O, 0, 1], dtype=np.int64)
-
-        best = None
-        rider_cap = self.R if self.greedy_top_k_couriers is None else min(self.R, int(self.greedy_top_k_couriers))
-        setattr(self.base, "greedy_top_k_positions", self.greedy_top_k_positions)
-        for ri, rider in enumerate(riders[: rider_cap]):
-            for oi, order in enumerate(orders[: self.O]):
-                try:
-                    p, d, delta = self.base._best_order_insertion(rider, order)
-                except Exception:
-                    continue
-                if not np.isfinite(delta):
-                    continue
-
-                p = int(p)
-                d = int(d)
-                if p < 0 or d <= p:
-                    continue
-                if p >= self.max_route_length or d >= self.max_route_length:
-                    continue
-
-                item = (float(delta), int(ri), int(oi), p, d)
-                if best is None or item[0] < best[0]:
-                    best = item
-
-        if best is None:
-            self._record_hotspot("greedy_insertion_action", time.perf_counter() - t0)
-            if self.progress_debug:
-                print("[progress] exiting greedy_insertion_action action=wait no_feasible", flush=True)
-            return np.asarray([self.R, self.O, 0, 1], dtype=np.int64)
-
-        _, ri, oi, p, d = best
+            return int(self.wait_action_idx)
         self._record_hotspot("greedy_insertion_action", time.perf_counter() - t0)
         if self.progress_debug:
-            print(f"[progress] exiting greedy_insertion_action action={[ri, oi, p, d]}", flush=True)
-        return np.asarray([ri, oi, p, d], dtype=np.int64)
+            print(
+                f"[progress] exiting greedy_insertion_action action_index=0 tuple={list(dispatch_actions[0])}",
+                flush=True,
+            )
+        return 0
 
     def reset(self, *, seed: int | None = None, options: dict | None = None):
         _obs, info = self.base.reset(seed=seed)
@@ -676,6 +818,9 @@ class DispatchPPOEnv(gym.Env):
         self._last_has_pair = False
         self._prev_action = None
         self._mask_cache_key = None
+        self._action_candidate_key = None
+        self._action_candidate_stats = {}
+        self._dispatch_action_tuples = []
         self._advance_until_decision()
         return self._build_obs(), info
      
@@ -708,12 +853,13 @@ class DispatchPPOEnv(gym.Env):
 
         act_diag = self.inspect_action(action, require_eta=True)
         act = np.asarray(act_diag["action"], dtype=np.int64)
+        action_index = int(act_diag.get("action_index", self.wait_action_idx))
         ri = int(act_diag["ri"])
         oi = int(act_diag["oi"])
         pickup_idx = int(act_diag["pickup_idx"])
         dropoff_idx = int(act_diag["dropoff_idx"])
 
-        if ri == self.R or oi == self.O:
+        if bool(act_diag.get("is_wait", False)):
             reward_wait_action = float(self.wait_action_penalty) * (1.0 + float(self.wait_pending_scale) * float(pending_now))
             reward += reward_wait_action
         else:
@@ -780,7 +926,7 @@ class DispatchPPOEnv(gym.Env):
                 reward += reward_dispatch_extra
 
         self._prev_action = tuple(int(x) for x in act.tolist())
-        is_wait = bool(ri == self.R or oi == self.O)
+        is_wait = bool(act_diag.get("is_wait", False))
         if is_wait or (not dispatched):
             reward_wait_backlog = self.wait_penalty * float(pending_now)
         else:
@@ -792,6 +938,7 @@ class DispatchPPOEnv(gym.Env):
 
         info["used_eta_pred"] = bool(used_pred)
         info["action"] = [int(x) for x in act.tolist()]
+        info["action_index"] = int(action_index)
         info["has_pair"] = bool(has_pair_at_decision)
         info["eta_cache_none"] = bool(self._eta_pred_cache is None)
         info["eta_cache_mean"] = float(np.mean(self._eta_pred_cache)) if self._eta_pred_cache is not None else float("nan")
@@ -836,166 +983,21 @@ class DispatchPPOEnv(gym.Env):
     
     def action_masks(self) -> np.ndarray:
         """
-        Factorized action masks for MultiDiscrete action space.
-        Cross-dimension constraints (e.g., dropoff_idx > pickup_idx) are checked in step().
+        Mask complete valid dispatch tuples, plus a dedicated wait slot.
         """
         t0 = time.perf_counter() if self.profile_hotspots else 0.0
         mask = self._mask_buf
-        mask.fill(False)
         riders, orders = self._get_candidates()
-        rr, oo = len(riders), len(orders)
-
-        load = getattr(self.base, "load", {})
-        rider_ids_key = tuple(int(r["rider_id"]) for r in riders)
-        loads_key = tuple(int(load.get(rid, 0)) for rid in rider_ids_key)
-        route_lens_key = tuple(int(len(getattr(self.base, "routes", {}).get(rid, []))) for rid in rider_ids_key)
-        key = (int(self.base.t), rr, oo, rider_ids_key, loads_key, route_lens_key)
+        riders, orders, dispatch_actions = self._ensure_action_candidates(riders, orders)
+        key = self._action_candidate_key
         if self._mask_cache_key == key:
             self._record_hotspot("action_masks", time.perf_counter() - t0)
             return self._mask_buf
 
-        rids = np.asarray(rider_ids_key, dtype=np.int32)
-        loads = np.asarray([int(load.get(int(rid), 0)) for rid in rids], dtype=np.int32)
-
-        n0 = int(self.R + 1)
-        n1 = int(self.O + 1)
-        n2 = int(self.max_route_length)
-        n3 = int(self.max_route_length)
-
-        s0 = 0
-        s1 = s0 + n0
-        s2 = s1 + n1
-        s3 = s2 + n2
-
-        # insertion indices always provide at least one safe value
-        mask[s2 + 0] = True
-        mask[s3 + min(1, n3 - 1)] = True
-
-        feasible_ri = set()
-        feasible_oi = set()
-        feasible_pick = set()
-        feasible_drop = set()
-        use_top_k = bool(self.mask_top_k > 0)
-        top_k_heap: List[Tuple[float, int, int, int, int]] = []
-        feasible_tuples: List[Tuple[float, int, int, int, int]] = []
-        route_cost_cache: Dict[Tuple[int, ...], float] = {}
-        rider_cap_eff = max(1, min(rr, self.R))
-        order_cap = min(oo, self.O)
-        if use_top_k and order_cap > 1:
-            order_cap = min(order_cap, max(1, int(np.ceil(float(self.mask_top_k) / float(2 * rider_cap_eff)))))
-        pair_eval_cap = None if (not use_top_k) else max(2, min(6, int(np.ceil(float(self.mask_top_k) / float(max(1, rider_cap_eff * max(1, order_cap)))))))
-        early_stop_target = None if (not use_top_k) else int(self.mask_top_k)
-        feasible_found = 0
-        stop_search = False
-        rider_order_pairs_evaluated = 0
-        insertion_pairs_evaluated = 0
-
-        def route_cost_cached(nodes: List[int]) -> float:
-            key_nodes = tuple(int(x) for x in nodes)
-            hit = route_cost_cache.get(key_nodes)
-            if hit is not None:
-                return float(hit)
-            val = float(self.base.compute_route_cost(list(key_nodes)))
-            route_cost_cache[key_nodes] = float(val)
-            return float(val)
-
-        for ri in range(min(rr, self.R)):
-            if stop_search:
-                break
-            rider = riders[ri]
-            rid = int(rider["rider_id"])
-            route = list(getattr(self.base, "routes", {}).get(rid, []))
-            route_len = int(len(getattr(self.base, "routes", {}).get(rid, [])))
-            max_pick = min(route_len, n2 - 1)
-            max_drop = min(route_len + 1, n3 - 1)
-            if max_drop <= 0:
-                continue
-            old_nodes = self.base._route_nodes_from_stops(rider, route)
-            old_cost = route_cost_cached(old_nodes)
-            cur_node = int(self.base.rider_pos.get(rid, int(rider.get("init_node", 0))))
-            order_indices = list(range(min(oo, self.O)))
-            if len(order_indices) > order_cap:
-                order_indices = sorted(
-                    order_indices,
-                    key=lambda oi: (
-                        float(self.base._eta_min(cur_node, int(orders[oi]["origin"])))
-                        + float(self.base._eta_min(int(orders[oi]["origin"]), int(orders[oi]["dest"])))
-                    ),
-                )[:order_cap]
-
-            for oi in order_indices:
-                if stop_search:
-                    break
-                rider_order_pairs_evaluated += 1
-                order = orders[oi]
-                oid = int(order.get("order_id", -1))
-                pstop = ("pickup", oid, int(order["origin"]))
-                dstop = ("dropoff", oid, int(order["dest"]))
-                pair_evals = 0
-                for p in range(0, max_pick + 1):
-                    if stop_search:
-                        break
-                    d_start = p + 1
-                    if d_start > max_drop:
-                        continue
-                    for d in range(d_start, max_drop + 1):
-                        if pair_eval_cap is not None and pair_evals >= pair_eval_cap:
-                            break
-                        cand = list(route)
-                        cand.insert(int(p), pstop)
-                        cand.insert(int(d), dstop)
-                        if not self.base._is_capacity_feasible_for_stops(rid, cand):
-                            continue
-                        insertion_pairs_evaluated += 1
-                        new_nodes = self.base._route_nodes_from_stops(rider, cand)
-                        delta = float(route_cost_cached(new_nodes) - old_cost)
-                        pair_evals += 1
-                        feasible_found += 1
-                        item = (float(delta), int(ri), int(oi), int(p), int(d))
-                        if use_top_k:
-                            heap_item = (-float(delta), int(ri), int(oi), int(p), int(d))
-                            if len(top_k_heap) < int(self.mask_top_k):
-                                heapq.heappush(top_k_heap, heap_item)
-                            elif float(delta) < -float(top_k_heap[0][0]):
-                                heapq.heapreplace(top_k_heap, heap_item)
-                        else:
-                            feasible_tuples.append(item)
-                        if early_stop_target is not None and feasible_found >= early_stop_target:
-                            stop_search = True
-                            break
-                    if pair_eval_cap is not None and pair_evals >= pair_eval_cap:
-                        break
-
-        if use_top_k:
-            feasible_tuples = sorted(
-                [(-float(neg_delta), int(ri), int(oi), int(p), int(d)) for neg_delta, ri, oi, p, d in top_k_heap],
-                key=lambda x: x[0],
-            )
-
-        for _delta, ri, oi, p, d in feasible_tuples:
-            feasible_ri.add(int(ri))
-            feasible_oi.add(int(oi))
-            feasible_pick.add(int(p))
-            feasible_drop.add(int(d))
-
-        for i in feasible_ri:
-            mask[s0 + i] = True
-        for i in feasible_oi:
-            mask[s1 + i] = True
-        for p in feasible_pick:
-            if 0 <= p < n2:
-                mask[s2 + p] = True
-        for d in feasible_drop:
-            if 0 <= d < n3:
-                mask[s3 + d] = True
-
-        has_nonwait = bool(feasible_ri) and bool(feasible_oi) and bool(feasible_pick) and bool(feasible_drop)
-        if has_nonwait:
-            mask[s0 + self.R] = False
-            mask[s1 + self.O] = False
-        else:
-            mask[s0 + self.R] = True
-            mask[s1 + self.O] = True
+        mask.fill(False)
+        for idx in range(len(dispatch_actions)):
+            mask[idx] = True
+        mask[self.wait_action_idx] = not bool(dispatch_actions)
 
         self._mask_cache_key = key
 
@@ -1003,17 +1005,25 @@ class DispatchPPOEnv(gym.Env):
         if getattr(self, "debug", False):
             self._dbg_capmask = getattr(self, "_dbg_capmask", 0) + 1
             if self._dbg_capmask <= 10:
-                print("[dbg cap]", "t", int(self.base.t), "loads", loads.tolist(), "kept", len(feasible_tuples), "topk", int(self.mask_top_k))
+                print(
+                    "[dbg cap]",
+                    "t",
+                    int(self.base.t),
+                    "kept",
+                    len(dispatch_actions),
+                    "topk",
+                    int(self.max_dispatch_actions),
+                )
         if self.profile_hotspots:
             self._dbg_mask_prof = getattr(self, "_dbg_mask_prof", 0) + 1
             if self._dbg_mask_prof <= 5 or (self._dbg_mask_prof % 50 == 0):
                 print(
                     "[profile][action_masks]",
                     f"t={int(self.base.t)}",
-                    f"rider_order_pairs={int(rider_order_pairs_evaluated)}",
-                    f"insertion_pairs={int(insertion_pairs_evaluated)}",
-                    f"feasible_found={int(feasible_found)}",
-                    f"kept={int(len(feasible_tuples))}",
+                    f"rider_order_pairs={int(self._action_candidate_stats.get('rider_order_pairs_evaluated', 0))}",
+                    f"insertion_pairs={int(self._action_candidate_stats.get('insertion_pairs_evaluated', 0))}",
+                    f"feasible_found={int(self._action_candidate_stats.get('feasible_found', 0))}",
+                    f"kept={int(len(dispatch_actions))}",
                     flush=True,
                 )
         self._record_hotspot("action_masks", time.perf_counter() - t0)

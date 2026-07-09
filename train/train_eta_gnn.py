@@ -22,7 +22,12 @@ def load_node_xy(nodes_csv: Path, num_nodes: int) -> torch.Tensor:
     with nodes_csv.open("r", encoding="utf-8") as f:
         r = csv.DictReader(f)
         fields = r.fieldnames or []
-        if "x" in fields and "y" in fields:
+        if "x_km" in fields and "y_km" in fields:
+            for row in r:
+                nid = int(row["node_id"])
+                xy[nid, 0] = float(row["x_km"])
+                xy[nid, 1] = float(row["y_km"])
+        elif "x" in fields and "y" in fields:
             for row in r:
                 nid = int(row["node_id"])
                 xy[nid, 0] = float(row["x"])
